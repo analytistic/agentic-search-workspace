@@ -11,6 +11,8 @@ ISP 从搜索 Agent 的多轮轨迹构建训练数据，在固定文档索引上
 | 训练与离线评测 | [finetune.py](src/isp/finetune.py) · [adapter.py](src/isp/adapter.py) · [retriever_bench.py](src/isp/retriever_bench.py) |
 | 实验脚本 | [experiments/](experiments/) |
 
+**主实验计划**　使用 InfoSeekQA 和 Wiki 语料采集轨迹并训练检索器，在 InfoSeek-Eval 上做同域评测，再将锁定的查询编码器迁移至 BrowseComp-Plus 做跨域评测。详见[研究记录第 5 节](RESEARCH.md#5-下一组实验)。下列命令复现已有的 BrowseComp-Plus 同域实验。
+
 ## 1. 安装与检查
 
 以下命令都在仓库根目录执行。新环境按 [pyproject.toml](pyproject.toml) 使用 Python 3.13 或更高版本。建议为推理服务单独准备环境。
@@ -77,7 +79,7 @@ python -m isp.eval --llm-kind openai --limit 4 --workers 1 \
 
 `--max-concurrency` 是每个 worker 的并发上限，`--rpm` 是全局请求速率上限。先跑通低并发，再比较不同并发下的完成率和吞吐。换 LLM、数据切分或检索器时使用独立的实验目录，避免 `--resume` 复用其他配置的轨迹。
 
-## 4. 复现实验的顺序
+## 4. 复现 BrowseComp-Plus 同域实验
 
 以下流程沿用研究记录中的固定路径。开始新一组实验前请保留旧的 `runs/`，使用单独的工作目录。Base 和在线评测会调用推理服务，数据构造也会请求裁判。离线检索评测无需调用 LLM。
 
@@ -108,4 +110,4 @@ bash isp/experiments/eval_fold0.sh val
 
 [run_compare.py](experiments/run_compare.py) 会重新训练四个检查点。[run_pareto_qa616.py](experiments/run_pareto_qa616.py) 可独立运行，会复用已存在的检查点及评测报告。`eval_fold0.sh all` 可在相同配置下补跑全量题目，其中包含训练题，必须分区统计。`run_baselines_830.sh all` 是另一条可选流程，依赖官方 LRAT 模型并包含多轮微调，不能用它替代上述留出折评测。
 
-研究记录中的具体样本数来自当时采集的 Base 轨迹、裁判缓存和划分。重新采集或更换 LLM 会改变数量。脚本中的 `616`、`166` 等名称沿用该次实验，引用结果前应核对报告内的实际 `n`。InfoSeek 迁移与多轮强化学习的设计见 [下一组实验](RESEARCH.md#5-下一组实验)。
+研究记录中的具体样本数来自当时采集的 Base 轨迹、裁判缓存和划分。重新采集或更换 LLM 会改变数量。脚本中的 `616`、`166` 等名称沿用该次实验，引用结果前应核对报告内的实际 `n`。这些脚本生成的模型仅用于同域分析，不作为跨域主实验的起点。
