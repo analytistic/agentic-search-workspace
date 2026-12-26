@@ -14,10 +14,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import time
 from dataclasses import dataclass, field
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 from .agentworker import AgentWorker, Trajectory
 
@@ -34,13 +35,20 @@ class RolloutConfig:
 
 @dataclass
 class QuerySample:
-    """一条训练样本：一个 query、一篇被浏览过的正例、若干被召回但没看的负例。"""
+    """一条训练样本：一个 query、一篇被浏览过的正例、若干被召回但没看的负例。
+
+    positives 记录同一搜索组内所有被连续浏览到的正例，避免把同组其他正例误标为负例；
+    post_browse_reasoning 记录浏览该文档后的下一轮思考文本，用于 LRAT 推理过滤与长度加权。
+    """
 
     query: str
     positive: str
     negatives: list[str] = field(default_factory=list)
     prompt: str = ""
     turn: int = -1  # 轨迹里这次搜索是第几次工具调用，排查用
+    positives: list[str] = field(default_factory=list)
+    post_browse_reasoning: Optional[str] = None
+    weight: float = 1.0
 
 
 class RolloutActorWorker:
@@ -60,6 +68,7 @@ class RolloutActorWorker:
         tools: Optional[dict] = None,
         config: Optional[RolloutConfig] = None,
         retriever=None,
+        tool_parser=None,
     ) -> None:
         self.config = config or RolloutConfig()
         self.agent = AgentWorker(
@@ -68,6 +77,7 @@ class RolloutActorWorker:
             max_concurrency=self.config.max_concurrency,
             max_turns=self.config.max_turns,
             system_prompt=self.config.system_prompt,
+            tool_parser=tool_parser,
         )
         self.retriever = retriever
         self.global_steps = 0
@@ -77,9 +87,19 @@ class RolloutActorWorker:
         """单条 prompt 跑一遍 agent，返回轨迹。"""
         return await self.agent.agent.run(prompt)
 
-    async def generate_batch(self, prompts: Sequence[str]) -> list[Trajectory]:
-        """批量采样，内部 create_task + Semaphore 限流。"""
-        return await self.agent.run_batch(list(prompts))
+    async def generate_batch(
+        self,
+        prompts: Sequence[str],
+        *,
+        on_event=None,
+        query_ids: Optional[Sequence[str]] = None,
+    ) -> list[Trajectory]:
+        """批量采样，内部 create_task + 槽位队列限流。"""
+        return await self.agent.run_batch(
+            list(prompts),
+            on_event=on_event,
+            query_ids=list(query_ids) if query_ids is not None else None,
+        )
 
     # ---------- 更新 ----------
     def update_actor(
@@ -149,12 +169,20 @@ def trajectory_as_dict(traj: Trajectory) -> dict:
     return {
         "prompt": traj.prompt,
         "final_answer": traj.final_answer,
+        "final_reasoning": traj.final_reasoning,
+        "reasoning_contents": traj.reasoning_contents,
         "turns": traj.turns,
         "error": traj.error,
         "elapsed": round(traj.elapsed, 4),
         "documents": traj.documents,
         "tool_calls": [
-            {"name": c.name, "arguments": c.arguments, "result": c.result, "documents": c.documents}
+            {
+                "name": c.name,
+                "arguments": c.arguments,
+                "result": c.result,
+                "documents": c.documents,
+                "reasoning_content": c.reasoning_content,
+            }
             for c in traj.tool_calls
         ],
     }
@@ -184,43 +212,136 @@ def save_trajectories(trajs: Sequence[Trajectory], path: str) -> str:
     return path
 
 
+def _post_browse_reasoning(traj: Trajectory, browse_idx: int) -> Optional[str]:
+    """取第 browse_idx 次工具调用之后的下一轮思考文本（LRAT 的 post-browse reasoning）。"""
+    next_idx = browse_idx + 1
+    if next_idx < len(traj.reasoning_contents) and traj.reasoning_contents[next_idx]:
+        return traj.reasoning_contents[next_idx]
+    if next_idx < len(traj.tool_calls) and traj.tool_calls[next_idx].reasoning_content:
+        return traj.tool_calls[next_idx].reasoning_content
+    if next_idx == len(traj.tool_calls) and traj.final_reasoning:
+        return traj.final_reasoning
+    return None
+
+
 def collect_samples(trajs: Sequence[Trajectory]) -> list[QuerySample]:
-    """从轨迹里挖正负样本：只认「搜索紧跟浏览」这一对。
+    """按搜索组聚合轨迹里的正负样本（类似 LRAT data_builder.py 的 run grouping）。
 
-    规则（用户设定）：
-        - 搜索之后的那一次调用必须是浏览，才构成一对；
-        - 浏览到的那篇 = 正样本；
-        - 同一次搜索里被召回、但没被浏览的 = 负样本。
-
-    搜索后面没接浏览的（直接给答案、或者继续搜），整段丢弃 —— 那是"召回但没验证"，
-    拿它当负例会教检索器把好文档推远。
+    规则：
+        - 每次 search 及其后紧邻的连续 browse 调用组成一个搜索组（直到下一次非 browse 调用）；
+        - 组内所有命中本次 search 召回集合的被浏览文档均聚合为 positives（保序去重）；
+        - 同一次 search 里被召回、但不在 positives 集合中的文档才作为 negatives，
+          不再把同一搜索后连续浏览的其他正例误当成负例；
+        - 每个 positive 产出一条 QuerySample，附带完整 positives 列表及该次 browse 后的思考文本；
+        - 后面没有任何有效 browse 的 search 整组丢弃（召回但未验证）。
     """
     samples: list[QuerySample] = []
     for traj in trajs:
         calls = traj.tool_calls
+        n_calls = len(calls)
         for i, call in enumerate(calls):
             if call.name != "search":
-                continue
-            nxt = calls[i + 1] if i + 1 < len(calls) else None
-            if nxt is None or nxt.name != "browse" or not nxt.documents:
-                continue
-            positive = str(nxt.documents[0])
-            recalled = [str(d) for d in call.documents]
-            if positive not in recalled:  # 浏览的不是这次搜索召回的，配对不成立
                 continue
             query = call.arguments.get("query") or call.arguments.get("q")
             if not query:
                 continue
-            samples.append(
-                QuerySample(
-                    query=str(query),
-                    positive=positive,
-                    negatives=[d for d in recalled if d != positive],
-                    prompt=traj.prompt,
-                    turn=i,
+            recalled = list(dict.fromkeys(str(d) for d in call.documents))
+            recalled_set = set(recalled)
+            if not recalled_set:
+                continue
+
+            positives: list[str] = []
+            pos_reasoning: dict[str, Optional[str]] = {}
+            pos_set: set[str] = set()
+            j = i + 1
+            while j < n_calls and calls[j].name == "browse":
+                post_r = _post_browse_reasoning(traj, j)
+                for doc in calls[j].documents:
+                    doc_id = str(doc)
+                    if doc_id in recalled_set and doc_id not in pos_set:
+                        pos_set.add(doc_id)
+                        positives.append(doc_id)
+                        pos_reasoning[doc_id] = post_r
+                j += 1
+
+            if not positives:
+                continue
+
+            negatives = [d for d in recalled if d not in pos_set]
+            for positive in positives:
+                samples.append(
+                    QuerySample(
+                        query=str(query),
+                        positive=positive,
+                        negatives=list(negatives),
+                        prompt=traj.prompt,
+                        turn=i,
+                        positives=list(positives),
+                        post_browse_reasoning=pos_reasoning.get(positive),
+                    )
                 )
-            )
     return samples
+
+
+def apply_length_weights(
+    samples: Sequence[QuerySample],
+    *,
+    min_weight: float = 0.5,
+    max_weight: float = 2.0,
+) -> list[QuerySample]:
+    """按 post-browse reasoning 长度计算 LRAT 风格的相关性强度权重（均值归一到 ~1.0）。
+
+    没有 reasoning 文本时保持 weight=1.0；存在长度差异时用 log1p(chars) 做 min-max 映射到
+    [min_weight, max_weight]，避免极长思考主导整个 batch。
+    """
+    if not samples:
+        return []
+    lengths = [len((s.post_browse_reasoning or "").strip()) for s in samples]
+    nonzero = [x for x in lengths if x > 0]
+    if not nonzero:
+        return list(samples)
+    lo = math.log1p(min(nonzero))
+    hi = math.log1p(max(nonzero))
+    span = hi - lo
+    out: list[QuerySample] = []
+    for s, length in zip(samples, lengths):
+        if length <= 0:
+            w = min_weight
+        elif span <= 1e-9:
+            w = 1.0
+        else:
+            frac = (math.log1p(length) - lo) / span
+            w = min_weight + frac * (max_weight - min_weight)
+        out.append(
+            QuerySample(
+                query=s.query,
+                positive=s.positive,
+                negatives=list(s.negatives),
+                prompt=s.prompt,
+                turn=s.turn,
+                positives=list(s.positives),
+                post_browse_reasoning=s.post_browse_reasoning,
+                weight=round(float(w), 4),
+            )
+        )
+    return out
+
+
+def filter_samples_by_reasoning(
+    samples: Sequence[QuerySample],
+    *,
+    min_chars: int = 1,
+    predicate: Optional[Callable[[QuerySample], bool]] = None,
+) -> list[QuerySample]:
+    """按 post-browse reasoning 过滤噪声正例（支持长度阈值或自定义 LLM judge 谓词）。"""
+    kept: list[QuerySample] = []
+    for s in samples:
+        if min_chars > 0 and len((s.post_browse_reasoning or "").strip()) < min_chars:
+            continue
+        if predicate is not None and not predicate(s):
+            continue
+        kept.append(s)
+    return kept
 
 
 def save_samples(samples: Sequence[QuerySample], path: str) -> str:
@@ -232,9 +353,12 @@ def save_samples(samples: Sequence[QuerySample], path: str) -> str:
                     {
                         "query": s.query,
                         "positive": s.positive,
+                        "positives": s.positives or [s.positive],
                         "negatives": s.negatives,
                         "prompt": s.prompt,
                         "turn": s.turn,
+                        "post_browse_reasoning": s.post_browse_reasoning,
+                        "weight": s.weight,
                     },
                     ensure_ascii=False,
                 )
@@ -253,9 +377,20 @@ def samples_from_eval(path: str) -> list[QuerySample]:
             if not line.strip():
                 continue
             r = json.loads(line)
-            traj = Trajectory(prompt=r.get("query", ""), final_answer=r.get("pred"))
+            traj = Trajectory(
+                prompt=r.get("query", ""),
+                final_answer=r.get("pred"),
+                final_reasoning=r.get("final_reasoning"),
+                reasoning_contents=list(r.get("reasoning_contents") or []),
+            )
             traj.tool_calls = [
-                ToolCall(c.get("name", ""), c.get("arguments") or {}, "", c.get("documents") or [])
+                ToolCall(
+                    c.get("name", ""),
+                    c.get("arguments") or {},
+                    "",
+                    c.get("documents") or [],
+                    reasoning_content=c.get("reasoning_content"),
+                )
                 for c in r.get("tool_calls", [])
             ]
             out.extend(collect_samples([traj]))

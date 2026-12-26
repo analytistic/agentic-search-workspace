@@ -22,6 +22,9 @@ from __future__ import annotations
 
 import argparse
 import logging
+import threading
+import time
+from collections import deque
 from typing import List, Optional
 
 from fastapi import FastAPI, HTTPException
@@ -64,10 +67,44 @@ class DocVectorRequest(BaseModel):
 
 def create_app(retriever: FlatRetriever) -> FastAPI:
     app = FastAPI(title="isp retriever")
+    stats_lock = threading.Lock()
+    stats = {
+        "started_at": time.time(),
+        "n_retrieve": 0,
+        "n_document": 0,
+        "retrieve_ms": deque(maxlen=200),
+        "document_ms": deque(maxlen=200),
+        "recent": deque(maxlen=60),
+    }
 
     @app.get("/health")
     def health() -> dict:
         return {"ok": True, "docs": len(retriever)}
+
+    @app.get("/stats")
+    def get_stats() -> dict:
+        with stats_lock:
+            r_ms = list(stats["retrieve_ms"])
+            d_ms = list(stats["document_ms"])
+            recent = list(stats["recent"])
+            n_ret = stats["n_retrieve"]
+            n_doc = stats["n_document"]
+            uptime = max(time.time() - stats["started_at"], 1e-3)
+        r_sorted = sorted(r_ms)
+        d_sorted = sorted(d_ms)
+        return {
+            "docs": len(retriever),
+            "device": str(retriever._device),
+            "uptime_sec": round(uptime, 1),
+            "n_retrieve": n_ret,
+            "n_document": n_doc,
+            "retrieve_qps": round(n_ret / uptime, 2),
+            "retrieve_p50_ms": round(r_sorted[len(r_sorted) // 2], 1) if r_sorted else None,
+            "retrieve_p95_ms": round(r_sorted[int(len(r_sorted) * 0.95)], 1) if r_sorted else None,
+            "document_p50_ms": round(d_sorted[len(d_sorted) // 2], 1) if d_sorted else None,
+            "preview_cache_size": len(retriever._preview_cache),
+            "recent": recent[-30:],
+        }
 
     @app.get("/version")
     def version() -> dict:
@@ -79,6 +116,7 @@ def create_app(retriever: FlatRetriever) -> FastAPI:
 
     @app.post("/retrieve")
     def retrieve(req: RetrieveRequest) -> dict:
+        t0 = time.perf_counter()
         if req.vector is not None:
             hits = retriever.search_vector(
                 req.vector, topk=req.topk, with_text=req.with_text, preview_tokens=req.preview_tokens
@@ -91,6 +129,19 @@ def create_app(retriever: FlatRetriever) -> FastAPI:
             )
         else:
             raise HTTPException(status_code=400, detail="query 和 vector 至少给一个")
+        ms = round((time.perf_counter() - t0) * 1000, 1)
+        with stats_lock:
+            stats["n_retrieve"] += 1
+            stats["retrieve_ms"].append(ms)
+            stats["recent"].append(
+                {
+                    "ts": time.time(),
+                    "kind": "retrieve",
+                    "query": (req.query or "<vector>")[:120],
+                    "ms": ms,
+                    "top_docids": [h.docid for h in hits[:5]],
+                }
+            )
         return {
             "version": retriever._adapter_version,
             "results": [{"docid": h.docid, "score": h.score, "text": h.text} for h in hits],
@@ -98,12 +149,26 @@ def create_app(retriever: FlatRetriever) -> FastAPI:
 
     @app.post("/document")
     def document(req: DocumentRequest) -> dict:
+        t0 = time.perf_counter()
         try:
             text = retriever.get_document(req.docid, max_chars=req.max_chars)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=f"没有这篇文档: {req.docid}") from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        ms = round((time.perf_counter() - t0) * 1000, 1)
+        with stats_lock:
+            stats["n_document"] += 1
+            stats["document_ms"].append(ms)
+            stats["recent"].append(
+                {
+                    "ts": time.time(),
+                    "kind": "browse",
+                    "docid": req.docid,
+                    "chars": len(text),
+                    "ms": ms,
+                }
+            )
         return {"docid": req.docid, "chars": len(text), "text": text, "version": retriever._adapter_version}
 
     @app.post("/adapter")

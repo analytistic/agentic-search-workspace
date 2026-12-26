@@ -35,6 +35,18 @@ class Hit:
     text: str = ""
 
 
+def last_token_pool(last_hidden_states, attention_mask):
+    """兼容左/右 padding 的末有效 token 池化（Qwen3-Embedding 官方实现）。"""
+    import torch
+
+    left_padding = bool((attention_mask[:, -1].sum() == attention_mask.shape[0]).item())
+    if left_padding:
+        return last_hidden_states[:, -1]
+    sequence_lengths = attention_mask.sum(dim=1) - 1
+    batch_size = last_hidden_states.shape[0]
+    return last_hidden_states[torch.arange(batch_size, device=last_hidden_states.device), sequence_lengths]
+
+
 def pick_device(prefer: str = "auto"):
     """cuda > mps > cpu。"""
     import torch
@@ -157,7 +169,7 @@ class FlatRetriever:
         batch_size: int = 16,
         instruction: str = QUERY_INSTRUCTION,
         dtype: str = "float16",
-        cache_groups: int = 4,
+        cache_groups: int = 16,
         max_chars: int = 0,
         preview_tokens: int = 64,
     ) -> None:
@@ -172,7 +184,8 @@ class FlatRetriever:
         # 检索结果里每篇文档给多少 token 的预览；浏览工具才给全文
         self.preview_tokens = preview_tokens
         self._preview_cache: dict[tuple, str] = {}
-        self._preview_cache_size = 4096
+        self._preview_cache_size = 32768
+        self._model_lock = threading.Lock()
 
         self.emb, self.docids = self._load_index(index_glob)
         self._pos = {d: i for i, d in enumerate(self.docids)}
@@ -321,15 +334,14 @@ class FlatRetriever:
         torch = self._torch
         prefix = self.instruction if mode == "query" else ""
         out = []
-        with torch.no_grad():
+        with self._model_lock, torch.no_grad():
             for i in range(0, len(texts), self.batch_size):
                 batch = [f"{prefix} {t}" if prefix else t for t in texts[i : i + self.batch_size]]
                 inputs = self._tokenizer(
                     batch, max_length=self.max_length, padding=True, truncation=True, return_tensors="pt"
                 ).to(self._device)
                 hidden = self._model(**inputs).last_hidden_state
-                last = inputs["attention_mask"].sum(dim=1) - 1
-                emb = hidden[torch.arange(hidden.size(0), device=hidden.device), last]
+                emb = last_token_pool(hidden, inputs["attention_mask"])
                 out.append(torch.nn.functional.normalize(emb.float(), p=2, dim=-1).cpu())
         return torch.cat(out)
 
@@ -370,13 +382,17 @@ class FlatRetriever:
         if cached is not None:
             return cached
         # 先按字符粗切，避免对五万字长文整体分词；8 字符/token 是安全上界
-        ids = self._tokenizer(
-            text[: n_tokens * 8], max_length=n_tokens, truncation=True, add_special_tokens=False
-        )["input_ids"]
-        out = self._tokenizer.decode(ids, skip_special_tokens=True)
-        if len(self._preview_cache) >= self._preview_cache_size:
-            self._preview_cache.pop(next(iter(self._preview_cache)))
-        self._preview_cache[key] = out
+        with self._model_lock:
+            cached = self._preview_cache.get(key)
+            if cached is not None:
+                return cached
+            ids = self._tokenizer(
+                text[: n_tokens * 8], max_length=n_tokens, truncation=True, add_special_tokens=False
+            )["input_ids"]
+            out = self._tokenizer.decode(ids, skip_special_tokens=True)
+            if len(self._preview_cache) >= self._preview_cache_size:
+                self._preview_cache.pop(next(iter(self._preview_cache)))
+            self._preview_cache[key] = out
         return out
 
     # ---------- 检索 ----------
@@ -395,8 +411,14 @@ class FlatRetriever:
             docid = self.docids[int(i)]
             text = ""
             if with_text and self.corpus:
-                full = self.corpus.get(docid)
-                text = self._preview(docid, full, n_preview) if n_preview > 0 else full
+                if n_preview > 0:
+                    cached = self._preview_cache.get((docid, n_preview))
+                    if cached is not None:
+                        text = cached
+                    else:
+                        text = self._preview(docid, self.corpus.get(docid), n_preview)
+                else:
+                    text = self.corpus.get(docid)
                 if text and self.max_chars > 0:
                     text = text[: self.max_chars]
             hits.append(Hit(docid=docid, score=float(score), text=text))

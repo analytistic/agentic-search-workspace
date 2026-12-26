@@ -3,16 +3,26 @@
 import asyncio
 import inspect
 import json
-import re
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional, Union
+
+from .harness import parse_tool_call
 
 logger = logging.getLogger(__name__)
 
-# LLM 接口：传入 messages，返回一段文本。厂商 SDK 由外部注入。
-LLMClient = Callable[[list[dict[str, Any]]], Awaitable[str]]
+
+@dataclass
+class LLMResponse:
+    """LLM 单轮回复：content 为可见输出，reasoning_content 为思考过程（可选）。"""
+
+    content: str
+    reasoning_content: Optional[str] = None
+
+
+# LLM 接口：传入 messages，返回文本或 LLMResponse。厂商 SDK 由外部注入。
+LLMClient = Callable[[list[dict[str, Any]]], Awaitable[Union[str, LLMResponse, dict[str, Any]]]]
 ToolFn = Callable[..., Any]
 
 SYSTEM_PROMPT = (
@@ -30,6 +40,7 @@ class ToolCall:
     arguments: dict[str, Any]
     result: str
     documents: list[str] = field(default_factory=list)
+    reasoning_content: Optional[str] = None
 
 
 @dataclass
@@ -42,6 +53,8 @@ class Trajectory:
     turns: int = 0
     error: Optional[str] = None
     elapsed: float = 0.0
+    final_reasoning: Optional[str] = None
+    reasoning_contents: list[Optional[str]] = field(default_factory=list)
 
     @property
     def documents(self) -> list[str]:
@@ -56,90 +69,21 @@ class Trajectory:
         return merged
 
 
-def _iter_json_objects(text: str):
-    """扫出文本里所有括号配平的 {...} 片段（跳过字符串里的括号）。"""
-    i, n = 0, len(text)
-    while i < n:
-        if text[i] == "{":
-            depth, in_str, esc, j = 0, False, False, i
-            while j < n:
-                ch = text[j]
-                if in_str:
-                    if esc:
-                        esc = False
-                    elif ch == "\\":
-                        esc = True
-                    elif ch == '"':
-                        in_str = False
-                elif ch == '"':
-                    in_str = True
-                elif ch == "{":
-                    depth += 1
-                elif ch == "}":
-                    depth -= 1
-                    if depth == 0:
-                        yield text[i : j + 1]
-                        break
-                j += 1
-            i = j + 1
-        else:
-            i += 1
+def _unpack_llm_reply(reply: Any) -> tuple[str, Optional[str]]:
+    """兼容 str / LLMResponse / dict 三种返回形态，拆出 (content, reasoning_content)。"""
+    if isinstance(reply, LLMResponse):
+        return reply.content or "", reply.reasoning_content
+    if isinstance(reply, dict):
+        reasoning = reply.get("reasoning_content")
+        if reasoning is None:
+            reasoning = reply.get("reasoning")
+        return str(reply.get("content") or ""), reasoning
+    return str(reply or ""), None
 
 
-_DSML_INVOKE = re.compile(r'invoke\s+name="([^"]+)"')
-_DSML_PARAM = re.compile(r'parameter\s+name="([^"]+)"[^>]*>(.*?)</', re.S)
-
-
-def _parse_dsml(text: str) -> Optional[tuple[str, dict[str, Any]]]:
-    """解析 deepseek 的原生工具调用格式：
-
-    <｜｜DSML｜｜ calls>
-    <｜｜DSML｜｜ invoke name="search">
-    <｜｜DSML｜｜ parameter name="query" string="true">关键词</｜｜DSML｜｜ parameter>
-    </｜｜DSML｜｜ invoke>
-    </｜｜DSML｜｜ calls>
-
-    这个模型有一半概率走这套格式，不认就会把工具调用当成最终答案。
-    """
-    invoke = _DSML_INVOKE.search(text)
-    if not invoke:
-        return None
-    tool = invoke.group(1).strip()
-    args: dict[str, Any] = {}
-    for name, raw in _DSML_PARAM.findall(text):
-        value = raw.strip().strip('"').strip("'").strip()
-        if value:
-            args[name] = value
-    return tool, args
-
-
-def _parse_tool_call(text: str) -> Optional[tuple[str, dict[str, Any]]]:
-    """从回复里提取工具调用；没有则返回 None（视为最终答案）。
-
-    两种格式都认：
-      1. 约定的 JSON（允许前后有脏字符，例如 <｜｜DSML｜｜...> 尾巴）
-      2. 模型原生的 DSML（invoke/parameter 标签）
-    """
-    s = text.strip()
-    if not s:
-        return None
-    try:
-        payload = json.loads(s)
-        candidates = [payload]
-    except (json.JSONDecodeError, ValueError):
-        candidates = []
-        for chunk in _iter_json_objects(s):
-            try:
-                candidates.append(json.loads(chunk))
-            except (json.JSONDecodeError, ValueError):
-                continue
-
-    for payload in candidates:
-        if isinstance(payload, dict) and isinstance(payload.get("tool"), str):
-            arguments = payload.get("arguments") or {}
-            return payload["tool"], arguments if isinstance(arguments, dict) else {}
-
-    return _parse_dsml(s)
+def _parse_tool_call(text: str, harness: str = "auto") -> Optional[tuple[str, dict[str, Any]]]:
+    """向后兼容入口：委托给 isp.harness.parse_tool_call（支持 JSON / Hunyuan XML / DeepSeek DSML）。"""
+    return parse_tool_call(text, harness=harness)
 
 
 class ToolAgentLoop:
@@ -151,15 +95,25 @@ class ToolAgentLoop:
         tools: Optional[dict[str, ToolFn]] = None,
         max_turns: int = 6,
         system_prompt: Optional[str] = None,
+        tool_parser: Optional[Callable[[str], Optional[tuple[str, dict[str, Any]]]]] = None,
     ) -> None:
         self.llm = llm
         self.tools: dict[str, ToolFn] = dict(tools or {})
         self.max_turns = max_turns
+        self.tool_parser = tool_parser or _parse_tool_call
         names = ", ".join(sorted(self.tools)) or "(none)"
         base = system_prompt or SYSTEM_PROMPT
         self.system_prompt = f"{base}\n\n可用工具: {names}"
 
-    async def run(self, prompt: str, max_turns: Optional[int] = None) -> Trajectory:
+    async def run(
+        self,
+        prompt: str,
+        max_turns: Optional[int] = None,
+        *,
+        on_event: Optional[Callable[[dict[str, Any]], None]] = None,
+        query_id: Optional[str] = None,
+        slot_id: Optional[int] = None,
+    ) -> Trajectory:
         """跑完一条轨迹：LLM → 解析工具调用 → 执行工具 → 回填上下文，直到给出答案或轮数用尽。"""
         limit = max_turns if max_turns is not None else self.max_turns
         trajectory = Trajectory(prompt=prompt)
@@ -168,32 +122,134 @@ class ToolAgentLoop:
             {"role": "user", "content": prompt},
         ]
         start = time.perf_counter()
+
+        def emit(event: str, **extra: Any) -> None:
+            if on_event is None:
+                return
+            try:
+                on_event(
+                    {
+                        "ts": time.time(),
+                        "event": event,
+                        "slot_id": slot_id,
+                        "query_id": query_id,
+                        "prompt": prompt[:140],
+                        **extra,
+                    }
+                )
+            except Exception:
+                pass
+
+        emit("dispatch", phase="llm_infer", turn=1)
+        empty_nudges = 0
         try:
             for turn in range(1, limit + 1):
                 trajectory.turns = turn
-                reply = await self.llm(messages)
-                messages.append({"role": "assistant", "content": reply})
+                emit("llm_start", phase="llm_infer", turn=turn)
+                t_llm = time.perf_counter()
+                raw_reply = await self.llm(messages)
+                llm_ms = round((time.perf_counter() - t_llm) * 1000, 1)
+                reply, reasoning = _unpack_llm_reply(raw_reply)
+                trajectory.reasoning_contents.append(reasoning)
 
-                parsed = _parse_tool_call(reply)
-                if parsed is None:  # 没有工具调用即最终答案
+                parsed = self.tool_parser(reply)
+                if parsed is None:  # 没有工具调用
+                    if not reply.strip() and empty_nudges < 2 and turn < limit:
+                        empty_nudges += 1
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    "Your previous response had no output text because reasoning hit the token limit. "
+                                    "Keep thinking concise and immediately output either a single tool-call JSON "
+                                    "or your concise one-line final answer."
+                                ),
+                            }
+                        )
+                        emit(
+                            "llm_done",
+                            phase="llm_infer",
+                            turn=turn,
+                            llm_ms=llm_ms,
+                            action="empty_retry",
+                            reasoning_chars=len(reasoning or ""),
+                            reasoning_preview=(reasoning or "")[-220:],
+                            answer_preview="",
+                        )
+                        continue
+                    messages.append({"role": "assistant", "content": reply})
                     trajectory.final_answer = reply.strip()
+                    trajectory.final_reasoning = reasoning
+                    emit(
+                        "llm_done",
+                        phase="done",
+                        turn=turn,
+                        llm_ms=llm_ms,
+                        action="answer",
+                        reasoning_chars=len(reasoning or ""),
+                        reasoning_preview=(reasoning or "")[-220:],
+                        answer_preview=trajectory.final_answer[:120],
+                    )
                     break
 
+                messages.append({"role": "assistant", "content": reply})
+
                 name, arguments = parsed
-                call = await self._call_tool(name, arguments)
+                tool_arg = str(arguments.get("query") or arguments.get("docid") or arguments)[:160]
+                emit(
+                    "tool_start",
+                    phase="retrieve" if name == "search" else ("browse" if name == "browse" else "tool"),
+                    turn=turn,
+                    llm_ms=llm_ms,
+                    action=name,
+                    tool_name=name,
+                    tool_arg=tool_arg,
+                    reasoning_chars=len(reasoning or ""),
+                    reasoning_preview=(reasoning or "")[-220:],
+                )
+                t_tool = time.perf_counter()
+                call = await self._call_tool(name, arguments, reasoning_content=reasoning)
+                tool_ms = round((time.perf_counter() - t_tool) * 1000, 1)
                 trajectory.tool_calls.append(call)
                 messages.append({"role": "tool", "name": name, "content": call.result})
+                emit(
+                    "tool_done",
+                    phase="llm_infer",
+                    turn=turn,
+                    tool_name=name,
+                    tool_arg=tool_arg,
+                    tool_ms=tool_ms,
+                    n_docs=len(call.documents),
+                    top_docs=call.documents[:5],
+                )
         except Exception as exc:  # 保留已完成的部分轨迹，错误只落在本条上
             trajectory.error = f"{type(exc).__name__}: {exc}"
         finally:
             trajectory.elapsed = time.perf_counter() - start
+            emit(
+                "done",
+                phase="idle",
+                turns=trajectory.turns,
+                n_search=sum(1 for c in trajectory.tool_calls if c.name == "search"),
+                n_browse=sum(1 for c in trajectory.tool_calls if c.name == "browse"),
+                elapsed=round(trajectory.elapsed, 2),
+                error=trajectory.error,
+                final_answer=(trajectory.final_answer or "")[:120],
+            )
         return trajectory
 
-    async def _call_tool(self, name: str, arguments: dict[str, Any]) -> ToolCall:
+    async def _call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        reasoning_content: Optional[str] = None,
+    ) -> ToolCall:
         """同步工具放进线程池执行，异常转成工具结果回给模型。"""
         tool = self.tools.get(name)
         if tool is None:
-            return ToolCall(name, arguments, f"error: unknown tool '{name}'")
+            return ToolCall(
+                name, arguments, f"error: unknown tool '{name}'", reasoning_content=reasoning_content
+            )
 
         # 模型常会多给参数（比如 max_results），按签名过滤掉，别让整次调用白跑
         try:
@@ -212,7 +268,12 @@ class ToolAgentLoop:
         try:
             raw = await asyncio.to_thread(tool, **arguments)
         except Exception as exc:
-            return ToolCall(name, arguments, f"error: {type(exc).__name__}: {exc}")
+            return ToolCall(
+                name,
+                arguments,
+                f"error: {type(exc).__name__}: {exc}",
+                reasoning_content=reasoning_content,
+            )
 
         if isinstance(raw, dict):  # 约定：{"text": ..., "documents": [...]}
             text = str(raw.get("text", ""))
@@ -220,7 +281,7 @@ class ToolAgentLoop:
         else:
             text = str(raw)
             documents = []
-        return ToolCall(name, arguments, text, documents)
+        return ToolCall(name, arguments, text, documents, reasoning_content=reasoning_content)
 
 
 class AgentWorker:
@@ -233,25 +294,43 @@ class AgentWorker:
         max_concurrency: int = 8,
         max_turns: int = 6,
         system_prompt: Optional[str] = None,
+        tool_parser: Optional[Callable[[str], Optional[tuple[str, dict[str, Any]]]]] = None,
     ) -> None:
         self.max_concurrency = max_concurrency
         self.agent = ToolAgentLoop(
-            llm=llm, tools=tools, max_turns=max_turns, system_prompt=system_prompt
+            llm=llm,
+            tools=tools,
+            max_turns=max_turns,
+            system_prompt=system_prompt,
+            tool_parser=tool_parser,
         )
 
-    async def run_batch(self, prompts: list[str]) -> list[Trajectory]:
-        """并发跑一批 prompt，返回与 prompts 顺序一致的轨迹列表。"""
-        semaphore = asyncio.Semaphore(self.max_concurrency)
+    async def run_batch(
+        self,
+        prompts: list[str],
+        *,
+        on_event: Optional[Callable[[dict[str, Any]], None]] = None,
+        query_ids: Optional[list[str]] = None,
+    ) -> list[Trajectory]:
+        """并发跑一批 prompt，返回与 prompts 顺序一致的轨迹列表，并为并发槽位分配稳定 slot_id。"""
+        slot_queue: asyncio.Queue[int] = asyncio.Queue()
+        for sid in range(max(1, self.max_concurrency)):
+            slot_queue.put_nowait(sid)
 
-        async def run_one(prompt: str) -> Trajectory:
-            async with semaphore:
-                try:
-                    return await self.agent.run(prompt)
-                except Exception as exc:  # 兜底：run 内部已自己记录错误
-                    logger.exception("trajectory failed: %s", prompt[:50])
-                    return Trajectory(prompt=prompt, error=f"{type(exc).__name__}: {exc}")
+        async def run_one(idx: int, prompt: str) -> Trajectory:
+            slot_id = await slot_queue.get()
+            qid = query_ids[idx] if query_ids and idx < len(query_ids) else str(idx)
+            try:
+                return await self.agent.run(
+                    prompt, on_event=on_event, query_id=qid, slot_id=slot_id
+                )
+            except Exception as exc:  # 兜底：run 内部已自己记录错误
+                logger.exception("trajectory failed: %s", prompt[:50])
+                return Trajectory(prompt=prompt, error=f"{type(exc).__name__}: {exc}")
+            finally:
+                slot_queue.put_nowait(slot_id)
 
-        tasks = [asyncio.create_task(run_one(prompt)) for prompt in prompts]
+        tasks = [asyncio.create_task(run_one(i, prompt)) for i, prompt in enumerate(prompts)]
         return await asyncio.gather(*tasks)
 
 

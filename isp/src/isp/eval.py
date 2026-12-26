@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextvars
 import glob
 import json
 import logging
@@ -25,8 +26,9 @@ import string
 import time
 from typing import Any, Optional, Sequence
 
-from .agentworker import MockLLM, Trajectory
-from .envfile import env, load_env
+from .agentworker import LLMResponse, MockLLM, Trajectory
+from .envfile import env, find_env_file, load_env, read_env_dict, resolve_provider_credentials
+from .harness import AVAILABLE_HARNESSES, resolve_harness
 from .training import RolloutActorWorker, RolloutConfig, init_ray, summarize_trajectories
 
 logger = logging.getLogger(__name__)
@@ -86,12 +88,37 @@ def resolve_glob(pattern: str) -> str:
         cur = parent
 
 
-def load_queries(path: str, limit: Optional[int] = None, offset: int = 0) -> list[dict]:
+def load_query_ids(path: str) -> set[str]:
+    """读取 query_id 列表（支持 JSON 数组、folds.json 风格 dict 或每行一个 id）。"""
+    p = resolve_path(path)
+    with open(p, encoding="utf-8") as f:
+        text = f.read().strip()
+    if not text:
+        return set()
+    if text[0] in "[{":
+        obj = json.loads(text)
+        if isinstance(obj, list):
+            return {str(x) for x in obj}
+        if isinstance(obj, dict) and "val_qids" in obj:
+            return {str(x) for x in obj["val_qids"]}
+        raise ValueError(f"无法从 JSON 文件解析 query_ids: {path}")
+    return {line.strip() for line in text.splitlines() if line.strip()}
+
+
+def load_queries(
+    path: str,
+    limit: Optional[int] = None,
+    offset: int = 0,
+    query_ids: Optional[set[str]] = None,
+) -> list[dict]:
     rows: list[dict] = []
     with open(resolve_path(path), encoding="utf-8") as f:
         for line in f:
             if line.strip():
-                rows.append(json.loads(line))
+                row = json.loads(line)
+                if query_ids is not None and str(row.get("query_id")) not in query_ids:
+                    continue
+                rows.append(row)
     rows = rows[offset:]
     return rows[:limit] if limit else rows
 
@@ -217,43 +244,226 @@ def aggregate_metrics(records: Sequence[dict]) -> dict:
 
 
 # ---------- LLM ----------
-def build_llm(spec: dict):
+def _normalize_openai_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """OpenAI 严格校验要求 role='tool' 必须带 tool_call_id 且紧跟含 tool_calls 的 assistant；
+    纯文本 JSON 工具协议发送前将无 tool_call_id 的 tool 消息转为 user 结果消息，避免网关 400。"""
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        if m.get("role") == "tool" and not m.get("tool_call_id"):
+            name = m.get("name") or "tool"
+            content = m.get("content") or ""
+            out.append({"role": "user", "content": f"[{name} result]\n{content}"})
+        else:
+            out.append(m)
+    return out
+
+
+def build_llm(
+    spec: dict,
+    on_phase: Optional[Any] = None,
+    slot_var: Optional[Any] = None,
+    runtime_state: Optional[dict[str, Any]] = None,
+):
     """返回一个 async 可调用：messages -> 文本。spec 必须是纯 dict（要过 Ray）。"""
     kind = spec.get("kind", "mock")
     if kind == "mock":
         return MockLLM(queries=["transistor history"], answer="unknown")
 
+    import random
     import httpx
 
     base_url = spec["base_url"].rstrip("/")
     model = spec["model"]
+    harness_name = str(spec.get("harness") or "auto")
     api_key = spec.get("api_key") or os.environ.get("OPENAI_API_KEY", "EMPTY")
     temperature = float(spec.get("temperature", 0.0))
     max_tokens = int(spec.get("max_tokens", 1024))
     timeout = float(spec.get("timeout", 120))
-    retries = int(spec.get("retries", 3))
+    retries = int(spec.get("retries", 12))
+    rpm = float(spec.get("rpm", 0) or 0)
+    workers = max(int(spec.get("workers", 1) or 1), 1)
+    total_rpm = float(spec.get("total_rpm", 0) or (rpm * workers if rpm > 0 else 0.0))
+    telemetry_dir = spec.get("telemetry_dir")
+    worker_id = int(spec.get("worker_id", 0) or 0)
+    control_path = os.path.join(telemetry_dir, "control.json") if telemetry_dir else None
+    rate_events_path = os.path.join(telemetry_dir, "rate_events.jsonl") if telemetry_dir else None
+    env_file_path = spec.get("env_file") or find_env_file()
 
-    async def llm(messages: list[dict[str, Any]]) -> str:
-        payload = {
-            "model": model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-        }
+    rt = runtime_state if runtime_state is not None else {}
+    rt.setdefault("llm_model", model)
+    rt.setdefault("llm_base_url", base_url)
+    rt.setdefault("harness", harness_name)
+    rt.setdefault("api_key", api_key)
+    rt.setdefault("custom_base_url", "")
+
+    env_cache: dict[str, Any] = {"mtime": -1.0, "data": {}}
+
+    def _refresh_provider_creds() -> None:
+        if env_file_path:
+            try:
+                st = os.stat(env_file_path)
+                if st.st_mtime != env_cache["mtime"]:
+                    env_cache["data"] = read_env_dict(env_file_path)
+                    env_cache["mtime"] = st.st_mtime
+            except OSError:
+                pass
+        _, resolved_url, resolved_key = resolve_provider_credentials(
+            rt.get("llm_model"),
+            rt.get("harness"),
+            env_cache["data"],
+            fallback_base_url=base_url,
+            fallback_api_key=api_key,
+        )
+        rt["llm_base_url"] = (rt.get("custom_base_url") or resolved_url or base_url).rstrip("/")
+        rt["api_key"] = resolved_key or api_key
+
+    _refresh_provider_creds()
+
+    client_box: list[Any] = [None]
+    pace_state: dict[str, Any] = {
+        "next_at": 0.0,
+        "cooldown_until": 0.0,
+        "min_interval": (60.0 / rpm) if rpm > 0 else 0.0,
+        "total_rpm": total_rpm,
+        "control_mtime": -1.0,
+        "last_check": 0.0,
+    }
+    pace_lock: list[Optional[asyncio.Lock]] = [None]
+
+    def _refresh_rpm_control(now: float) -> None:
+        if (now - pace_state["last_check"]) < 0.35:
+            return
+        pace_state["last_check"] = now
+        if control_path:
+            try:
+                st = os.stat(control_path)
+                if st.st_mtime != pace_state["control_mtime"]:
+                    with open(control_path, encoding="utf-8") as f:
+                        data = json.load(f)
+                    pace_state["control_mtime"] = st.st_mtime
+                    if data.get("rpm") is not None:
+                        new_total = float(data["rpm"])
+                        pace_state["total_rpm"] = max(0.0, new_total)
+                        new_worker_rpm = (pace_state["total_rpm"] / workers) if pace_state["total_rpm"] > 0 else 0.0
+                        new_interval = (60.0 / new_worker_rpm) if new_worker_rpm > 0 else 0.0
+                        pace_state["min_interval"] = new_interval
+                        if pace_state["next_at"] > now + new_interval:
+                            pace_state["next_at"] = now + new_interval
+                    if isinstance(data.get("llm_model"), str) and data["llm_model"].strip():
+                        rt["llm_model"] = data["llm_model"].strip()
+                    if isinstance(data.get("llm_base_url"), str) and data["llm_base_url"].strip():
+                        rt["custom_base_url"] = data["llm_base_url"].strip().rstrip("/")
+                    if isinstance(data.get("harness"), str) and data["harness"].strip():
+                        rt["harness"] = data["harness"].strip().lower()
+            except FileNotFoundError:
+                pass
+            except Exception:
+                pass
+        _refresh_provider_creds()
+
+    def _append_rate_event(event_type: str, **extra: Any) -> None:
+        if not rate_events_path:
+            return
+        try:
+            os.makedirs(os.path.dirname(rate_events_path), exist_ok=True)
+            row = {
+                "ts": time.time(),
+                "type": event_type,
+                "worker_id": worker_id,
+                "rpm": round(pace_state["total_rpm"], 2),
+                **extra,
+            }
+            with open(rate_events_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+
+    def _notify_phase(phase: str) -> None:
+        if on_phase is None or slot_var is None:
+            return
+        sid = slot_var.get()
+        if sid is None:
+            return
+        try:
+            on_phase(sid, phase)
+        except Exception:
+            pass
+
+    async def _wait_slot() -> None:
+        if pace_lock[0] is None:
+            pace_lock[0] = asyncio.Lock()
+        async with pace_lock[0]:
+            now = time.monotonic()
+            _refresh_rpm_control(now)
+            min_interval = pace_state["min_interval"]
+            if min_interval <= 0 and pace_state["cooldown_until"] <= now:
+                _notify_phase("llm_infer")
+                return
+            target = max(now, pace_state["next_at"], pace_state["cooldown_until"])
+            wait = target - now
+            pace_state["next_at"] = target + min_interval
+        if wait > 0.08:
+            _notify_phase("rpm_wait")
+            await asyncio.sleep(wait)
+        elif wait > 0:
+            await asyncio.sleep(wait)
+        _notify_phase("llm_infer")
+
+    async def llm(messages: list[dict[str, Any]]) -> LLMResponse:
+        if client_box[0] is None:
+            client_box[0] = httpx.AsyncClient(
+                timeout=timeout,
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            )
+        client = client_box[0]
         last: Optional[Exception] = None
         for attempt in range(retries):
+            await _wait_slot()
+            cur_model = rt["llm_model"]
+            cur_url = rt["llm_base_url"].rstrip("/")
+            cur_key = rt.get("api_key") or api_key
+            cur_harness = resolve_harness(rt.get("harness", "auto"), cur_model)
+            payload = {
+                "model": cur_model,
+                "messages": _normalize_openai_messages(messages),
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            }
             try:
-                async with httpx.AsyncClient(timeout=timeout) as client:
-                    resp = await client.post(
-                        f"{base_url}/chat/completions",
-                        json=payload,
-                        headers={"Authorization": f"Bearer {api_key}"},
-                    )
-                    resp.raise_for_status()
-                    return resp.json()["choices"][0]["message"]["content"] or ""
-            except Exception as exc:  # 网络抖动重试，最后仍然失败就抛出去
+                resp = await client.post(
+                    f"{cur_url}/chat/completions",
+                    json=payload,
+                    headers={"Authorization": f"Bearer {cur_key}"},
+                )
+                resp.raise_for_status()
+                message = resp.json()["choices"][0]["message"]
+                content, reasoning = cur_harness.extract_response(message)
+                return LLMResponse(content=content, reasoning_content=reasoning)
+            except Exception as exc:  # 网络抖动或 429 限流：共享冷却 + 带随机抖动的指数退避
                 last = exc
-                await asyncio.sleep(1.5 * (attempt + 1))
+                delay = min(1.5 * (2 ** attempt), 30.0) * random.uniform(0.8, 1.25)
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+                    status = exc.response.status_code
+                    if status == 429:
+                        ra = exc.response.headers.get("Retry-After")
+                        try:
+                            delay = max(float(ra), 2.0) * random.uniform(0.95, 1.35) if ra else min(4.0 * (1.8 ** attempt), 65.0) * random.uniform(0.8, 1.3)
+                        except ValueError:
+                            delay = min(4.0 * (1.8 ** attempt), 65.0) * random.uniform(0.8, 1.3)
+                        pace_state["cooldown_until"] = max(
+                            pace_state["cooldown_until"],
+                            time.monotonic() + min(delay, 20.0),
+                        )
+                        _append_rate_event(
+                            "429",
+                            attempt=attempt + 1,
+                            delay=round(delay, 2),
+                            retry_after=ra,
+                        )
+                        _notify_phase("rate_limit")
+                    elif 400 <= status < 500 and status not in (408, 429):
+                        break
+                await asyncio.sleep(delay)
         raise RuntimeError(f"LLM 调用失败: {type(last).__name__}: {last}")
 
     return llm
@@ -297,12 +507,13 @@ def build_tools(spec: dict):
 
 
 # ---------- 本地检索服务 ----------
-def start_local_server(spec: dict, port: int = 8137):
+def start_local_server(spec: dict, port: int = 8137, retriever=None):
     """在主进程起一份检索服务（一个索引 + 一个编码器），actor 只连 URL。
 
     为什么不在 actor 里各建一份：4 个 actor 各加载 1.2G 编码器 + 0.41G 索引会直接把
-    内存打爆（实测 worker 被系统杀掉）。
+    内存打爆（实测 worker 被系统杀掉）。支持传入已有 retriever 实例以便多轮复用。
     """
+    import socket
     import threading
 
     import uvicorn
@@ -310,32 +521,213 @@ def start_local_server(spec: dict, port: int = 8137):
     from .retriever import FlatRetriever
     from .server import create_app
 
-    retriever = FlatRetriever(
-        index_glob=spec["index_glob"],
-        corpus_path=spec.get("corpus_path"),
-        model_path=spec.get("model_path"),
-        device=spec.get("device", "auto"),
-        preview_tokens=spec.get("preview_tokens", 64),
-    )
+    if retriever is None:
+        retriever = FlatRetriever(
+            index_glob=spec["index_glob"],
+            corpus_path=spec.get("corpus_path"),
+            model_path=spec.get("model_path"),
+            device=spec.get("device", "auto"),
+            preview_tokens=spec.get("preview_tokens", 64),
+        )
+    if spec.get("adapter_path"):
+        retriever.commit_adapter(path=spec["adapter_path"], version=os.path.basename(spec["adapter_path"]))
+    if port == 0:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
     server = uvicorn.Server(uvicorn.Config(create_app(retriever), host="127.0.0.1", port=port, log_level="error"))
-    threading.Thread(target=server.run, daemon=True).start()
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
     for _ in range(400):
         if server.started:
             break
         time.sleep(0.05)
     if not server.started:
         raise RuntimeError(f"检索服务没起来（端口 {port}）")
-    return f"http://127.0.0.1:{port}", retriever
+    return f"http://127.0.0.1:{port}", (retriever, server, thread)
+
+
+def stop_local_server(handle) -> None:
+    """关闭 start_local_server 起的 uvicorn 线程并释放端口。"""
+    if not handle or not isinstance(handle, tuple) or len(handle) < 3:
+        return
+    _, server, thread = handle
+    server.should_exit = True
+    thread.join(timeout=5.0)
 
 
 # ---------- Ray worker ----------
+def _atomic_write_json(path: str, payload: dict) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
 class EvalWorker(RolloutActorWorker):
     """在 actor 进程里按 spec 自建 LLM 与工具，避免把闭包/句柄 pickle 过去。"""
 
-    def __init__(self, llm_spec: dict, tools_spec: dict, config: RolloutConfig) -> None:
-        llm = build_llm(llm_spec)
+    def __init__(
+        self,
+        llm_spec: dict,
+        tools_spec: dict,
+        config: RolloutConfig,
+        worker_id: int = 0,
+        telemetry_dir: Optional[str] = None,
+    ) -> None:
+        llm_cfg = dict(llm_spec)
+        if telemetry_dir:
+            llm_cfg["telemetry_dir"] = telemetry_dir
+        llm_cfg["worker_id"] = worker_id
+        self.worker_id = worker_id
+        self.telemetry_dir = telemetry_dir
+        self._slots: dict[str, dict[str, Any]] = {
+            str(s): {"slot_id": s, "phase": "idle"} for s in range(max(1, config.max_concurrency))
+        }
+        self._completed = 0
+        self._total_search = 0
+        self._total_browse = 0
+        self._slot_var = contextvars.ContextVar(f"_active_slot_{worker_id}", default=None)
+        self._runtime_state: dict[str, Any] = {
+            "llm_model": str(llm_cfg.get("model") or ""),
+            "llm_base_url": str(llm_cfg.get("base_url") or "").rstrip("/"),
+            "harness": str(llm_cfg.get("harness") or "auto"),
+        }
+        llm = build_llm(
+            llm_cfg,
+            on_phase=self._on_llm_phase,
+            slot_var=self._slot_var,
+            runtime_state=self._runtime_state,
+        )
         tools, keepalive = build_tools(tools_spec)
-        super().__init__(llm=llm, tools=tools, config=config, retriever=keepalive)
+        super().__init__(
+            llm=llm,
+            tools=tools,
+            config=config,
+            retriever=keepalive,
+            tool_parser=self._parse_tool,
+        )
+        self._flush_worker_state()
+
+    def _parse_tool(self, text: str) -> Optional[tuple[str, dict[str, Any]]]:
+        h = resolve_harness(self._runtime_state.get("harness", "auto"), self._runtime_state.get("llm_model"))
+        return h.parse_tool_call(text)
+
+    def _on_llm_phase(self, sid: str, phase: str) -> None:
+        cur = self._slots.get(str(sid))
+        if cur is None or cur.get("phase") == phase:
+            return
+        now = time.time()
+        cur["phase"] = phase
+        cur["phase_since"] = now
+        cur["updated_at"] = now
+        self._flush_worker_state()
+
+    def _flush_worker_state(self) -> None:
+        if not self.telemetry_dir:
+            return
+        try:
+            _atomic_write_json(
+                os.path.join(self.telemetry_dir, f"worker_{self.worker_id}.json"),
+                {
+                    "worker_id": self.worker_id,
+                    "pid": os.getpid(),
+                    "updated_at": time.time(),
+                    "completed": self._completed,
+                    "total_search": self._total_search,
+                    "total_browse": self._total_browse,
+                    "slots": self._slots,
+                },
+            )
+        except Exception:
+            pass
+
+    def _append_event(self, ev: dict[str, Any]) -> None:
+        if not self.telemetry_dir:
+            return
+        try:
+            os.makedirs(self.telemetry_dir, exist_ok=True)
+            with open(os.path.join(self.telemetry_dir, "events.jsonl"), "a", encoding="utf-8") as f:
+                f.write(json.dumps({"worker_id": self.worker_id, **ev}, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+
+    def _on_event(self, ev: dict[str, Any]) -> None:
+        sid = str(ev.get("slot_id", 0))
+        self._slot_var.set(sid)
+        cur = self._slots.setdefault(sid, {"slot_id": int(sid), "phase": "idle"})
+        kind = ev.get("event")
+        cur["updated_at"] = ev.get("ts", time.time())
+        cur["phase"] = ev.get("phase", cur.get("phase", "idle"))
+        if ev.get("query_id") is not None:
+            cur["query_id"] = ev["query_id"]
+        if ev.get("prompt"):
+            cur["prompt"] = ev["prompt"]
+        if "turn" in ev:
+            cur["turn"] = ev["turn"]
+        if kind == "dispatch":
+            cur["started_at"] = ev.get("ts", time.time())
+            cur["phase_since"] = ev.get("ts", time.time())
+            cur["active_tool"] = None
+            cur["n_search"] = 0
+            cur["n_browse"] = 0
+            cur["tool_arg"] = ""
+            cur["reasoning_preview"] = ""
+            cur["reasoning_chars"] = 0
+            cur["llm_ms"] = None
+            cur["tool_ms"] = None
+            cur["error"] = None
+            self._append_event(ev)
+        elif kind == "llm_start":
+            cur["phase_since"] = ev.get("ts", time.time())
+            cur["active_tool"] = None
+        elif kind == "tool_start":
+            cur["phase_since"] = ev.get("ts", time.time())
+            cur["active_tool"] = ev.get("tool_name")
+            cur["action"] = ev.get("action")
+            cur["tool_arg"] = ev.get("tool_arg", "")
+            cur["llm_ms"] = ev.get("llm_ms")
+            cur["reasoning_chars"] = ev.get("reasoning_chars", 0)
+            cur["reasoning_preview"] = ev.get("reasoning_preview", "")
+            if ev.get("tool_name") == "search":
+                cur["n_search"] = cur.get("n_search", 0) + 1
+                self._total_search += 1
+            elif ev.get("tool_name") == "browse":
+                cur["n_browse"] = cur.get("n_browse", 0) + 1
+                self._total_browse += 1
+            self._append_event(ev)
+        elif kind == "tool_done":
+            cur["tool_ms"] = ev.get("tool_ms")
+            cur["top_docs"] = ev.get("top_docs", [])
+            self._append_event(ev)
+        elif kind == "llm_done":
+            cur["llm_ms"] = ev.get("llm_ms")
+            cur["action"] = ev.get("action")
+            cur["reasoning_chars"] = ev.get("reasoning_chars", 0)
+            cur["reasoning_preview"] = ev.get("reasoning_preview", "")
+            cur["answer_preview"] = ev.get("answer_preview", "")
+            self._append_event(ev)
+        elif kind == "done":
+            cur["phase"] = "idle"
+            cur["last_elapsed"] = ev.get("elapsed")
+            cur["last_turns"] = ev.get("turns")
+            cur["error"] = ev.get("error")
+            self._completed += 1
+            self._append_event(ev)
+        self._flush_worker_state()
+
+    async def generate_batch(self, prompts: Sequence[str], query_ids: Optional[Sequence[str]] = None) -> list[Trajectory]:
+        return await super().generate_batch(prompts, on_event=self._on_event, query_ids=query_ids)
+
+    async def run_one(self, prompt: str, query_id: str, slot_id: int) -> Trajectory:
+        """单槽位流式执行一题，由主进程动态派发，消除批内木桶尾延迟。"""
+        return await self.agent.agent.run(
+            prompt,
+            on_event=self._on_event,
+            query_id=query_id,
+            slot_id=slot_id,
+        )
 
 
 # ---------- 主流程 ----------
@@ -367,8 +759,16 @@ def build_records(rows: Sequence[dict], trajs: Sequence[Trajectory], qrels: Opti
             "elapsed": round(traj.elapsed, 2),
             "n_search": sum(1 for c in traj.tool_calls if c.name == "search"),
             "n_browse": sum(1 for c in traj.tool_calls if c.name == "browse"),
+            "final_reasoning": traj.final_reasoning,
+            "reasoning_contents": traj.reasoning_contents,
             "tool_calls": [
-                {"name": c.name, "arguments": c.arguments, "documents": c.documents} for c in traj.tool_calls
+                {
+                    "name": c.name,
+                    "arguments": c.arguments,
+                    "documents": c.documents,
+                    "reasoning_content": c.reasoning_content,
+                }
+                for c in traj.tool_calls
             ],
         }
         qid = rec["query_id"]
@@ -396,105 +796,35 @@ def flush_outputs(out_dir: str, records: Sequence[dict]) -> None:
         json.dump(partial, f, ensure_ascii=False, indent=2)
 
 
-async def run_eval(args) -> dict:
-    rows = load_queries(args.queries, limit=args.limit, offset=args.offset)
-    if not rows:
-        raise SystemExit("没有题目可跑")
-
-    batch_size = min(args.batch_size, len(rows))
-    per_worker = max(1, -(-batch_size // args.workers))  # 向上取整
-    concurrency = args.max_concurrency or per_worker  # 默认让分到的条全部在飞
-    logger.info(
-        "题目 %d 条 | 每批 %d 条 → %d 个 worker × %d 条并发（每 worker 同时 %d 条）",
-        len(rows), batch_size, args.workers, per_worker, concurrency,
-    )
-
-    llm_spec = {
-        "kind": args.llm_kind,
-        "base_url": args.llm_base_url,
-        "model": args.llm_model,
-        "api_key": args.llm_api_key,
-        "temperature": args.temperature,
-        "max_tokens": args.max_tokens,
-    }
-    keepalive = None
-    tools_spec = {
-        "retriever_url": args.retriever_url,
-        "topk": args.topk,
-        "preview_tokens": args.preview_tokens,
-    }
-    if not tools_spec["retriever_url"]:
-        if not args.index_glob:
-            raise SystemExit("要么给 --retriever-url，要么给 --index-glob 让主进程起一个本地检索服务")
-        tools_spec["retriever_url"], keepalive = start_local_server(
-            {
-                "index_glob": resolve_glob(args.index_glob),
-                "corpus_path": resolve_path(args.corpus_path) if args.corpus_path else None,
-                "model_path": resolve_path(args.model_path) if args.model_path else None,
-                "device": args.device,
-                "preview_tokens": args.preview_tokens,
-            },
-            port=args.serve_port,
-        )
-        logger.info("本地检索服务已起: %s", tools_spec["retriever_url"])
-    config = RolloutConfig(
-        max_concurrency=concurrency, max_turns=args.max_turns, system_prompt=BROWSECOMP_SYSTEM
-    )
-
-    qrels = {
-        "evidence": load_qrels(os.path.join(args.qrels_dir, "qrels_evidence.txt")),
-        "gold": load_qrels(os.path.join(args.qrels_dir, "qrels_gold.txt")),
-        "negative": load_qrels(os.path.join(args.qrels_dir, "qrels_negative.txt")),
-    }
-    logger.info(
-        "qrels: evidence %d 题 / gold %d 题 / negative %d 题",
-        len(qrels["evidence"]), len(qrels["gold"]), len(qrels["negative"]),
-    )
-
-    init_ray()
-    import ray
-
-    worker_cls = ray.remote(EvalWorker)
-    workers = [worker_cls.remote(llm_spec, tools_spec, config) for _ in range(args.workers)]
-
-    records: list[dict] = []
-    trajs: list[Trajectory] = []
-    t0 = time.time()
-    n_batches = (len(rows) + batch_size - 1) // batch_size
-    try:
-        for bi, start in enumerate(range(0, len(rows), batch_size), start=1):
-            batch_rows = rows[start : start + batch_size]
-            parts = chunk([build_prompt(r) for r in batch_rows], args.workers)
-            outs = await asyncio.gather(*[w.generate_batch.remote(p) for w, p in zip(workers, parts)])
-            batch_trajs = [t for out in outs for t in out]
-            trajs.extend(batch_trajs)
-
-            batch_records = build_records(batch_rows, batch_trajs, qrels)
-            records.extend(batch_records)
-            logger.info(
-                "batch %d/%d 完成: %d 条, 累计 EM %.2f%%, 累计证据召回 %.2f%%, "
-                "本批平均轮数 %.1f, search %.1f, browse %.1f, 用时 %.0fs",
-                bi, n_batches, len(batch_records),
-                100 * sum(r["em"] for r in records) / len(records),
-                100 * (aggregate_metrics(records).get("evidence_recall_macro") or 0.0),
-                sum(r["turns"] for r in batch_records) / max(len(batch_records), 1),
-                sum(r["n_search"] for r in batch_records) / max(len(batch_records), 1),
-                sum(r["n_browse"] for r in batch_records) / max(len(batch_records), 1),
-                time.time() - t0,
-            )
-            flush_outputs(args.out, records)
-    finally:
-        for w in workers:
+def load_existing_records(out_dir: str) -> dict[str, dict]:
+    """从已有 trajectories.jsonl 里加载已完成且无报错的记录，供 --resume 续跑。"""
+    if not out_dir:
+        return {}
+    path = os.path.join(out_dir, "trajectories.jsonl")
+    if not os.path.isfile(path):
+        return {}
+    done: dict[str, dict] = {}
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
             try:
-                ray.kill(w)
-            except Exception:
-                pass
-    elapsed = time.time() - t0
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            qid = str(rec.get("query_id", ""))
+            if qid and not rec.get("error"):
+                done[qid] = rec
+    return done
 
-    n = len(records)
+
+def summarize_records(records: Sequence[dict], *, elapsed: float, workers: int, batch_size: int,
+                      per_worker: int, concurrency: int, config_meta: Optional[dict] = None,
+                      trajs: Sequence[Trajectory] = ()) -> dict:
+    n = max(len(records), 1)
     summary = {
-        "n": n,
-        "workers": args.workers,
+        "n": len(records),
+        "workers": workers,
         "batch_size": batch_size,
         "per_worker": per_worker,
         "concurrency_per_worker": concurrency,
@@ -509,8 +839,228 @@ async def run_eval(args) -> dict:
             sum(r["n_browse"] for r in records) / max(sum(r["n_search"] for r in records), 1), 3
         ),
         "retrieval": aggregate_metrics(records),
-        "trajectory_stats": summarize_trajectories(trajs),
+        "trajectory_stats": summarize_trajectories(trajs) if trajs else {"n": len(records)},
     }
+    if config_meta:
+        summary["config"] = config_meta
+    return summary
+
+
+async def run_eval(args, *, retriever=None) -> dict:
+    qid_filter = load_query_ids(args.query_ids_file) if getattr(args, "query_ids_file", None) else None
+    rows = load_queries(args.queries, limit=args.limit, offset=args.offset, query_ids=qid_filter)
+    if not rows:
+        raise SystemExit("没有题目可跑")
+
+    existing = load_existing_records(args.out) if getattr(args, "resume", False) else {}
+    pending_rows = [r for r in rows if str(r.get("query_id")) not in existing]
+    if existing:
+        logger.info("resume: 复用已完成 %d 条，剩余待跑 %d 条", len(rows) - len(pending_rows), len(pending_rows))
+
+    batch_size = min(args.batch_size, max(len(pending_rows), 1))
+    per_worker = max(1, -(-batch_size // args.workers))  # 向上取整
+    concurrency = args.max_concurrency or per_worker  # 默认让分到的条全部在飞
+    logger.info(
+        "题目 %d 条（待跑 %d 条） | 每批 %d 条 → %d 个 worker × %d 条并发（每 worker 同时 %d 条）",
+        len(rows), len(pending_rows), batch_size, args.workers, per_worker, concurrency,
+    )
+
+    total_rpm = float(getattr(args, "rpm", 0) or 0)
+    worker_rpm = (total_rpm / max(args.workers, 1)) if total_rpm > 0 else 0.0
+    harness_name = str(getattr(args, "harness", "auto") or "auto")
+    llm_spec = {
+        "kind": args.llm_kind,
+        "base_url": args.llm_base_url,
+        "model": args.llm_model,
+        "harness": harness_name,
+        "api_key": args.llm_api_key,
+        "temperature": args.temperature,
+        "max_tokens": args.max_tokens,
+        "rpm": worker_rpm,
+        "total_rpm": total_rpm,
+        "workers": max(args.workers, 1),
+        "env_file": find_env_file(),
+    }
+    config_meta = {
+        "llm_kind": args.llm_kind,
+        "llm_base_url": args.llm_base_url if args.llm_kind != "mock" else None,
+        "llm_model": args.llm_model,
+        "temperature": args.temperature,
+        "max_tokens": args.max_tokens,
+        "max_turns": args.max_turns,
+        "topk": args.topk,
+        "preview_tokens": args.preview_tokens,
+        "model_path": args.model_path,
+        "adapter_path": getattr(args, "adapter_path", None),
+        "index_glob": args.index_glob,
+        "queries": args.queries,
+        "query_ids_file": getattr(args, "query_ids_file", None),
+        "offset": args.offset,
+        "limit": args.limit,
+    }
+    keepalive = None
+    tools_spec = {
+        "retriever_url": args.retriever_url,
+        "topk": args.topk,
+        "preview_tokens": args.preview_tokens,
+    }
+
+    qrels = {
+        "evidence": load_qrels(os.path.join(args.qrels_dir, "qrels_evidence.txt")),
+        "gold": load_qrels(os.path.join(args.qrels_dir, "qrels_gold.txt")),
+        "negative": load_qrels(os.path.join(args.qrels_dir, "qrels_negative.txt")),
+    }
+    logger.info(
+        "qrels: evidence %d 题 / gold %d 题 / negative %d 题",
+        len(qrels["evidence"]), len(qrels["gold"]), len(qrels["negative"]),
+    )
+
+    done_by_qid: dict[str, dict] = {
+        str(r.get("query_id")): existing[str(r.get("query_id"))]
+        for r in rows
+        if str(r.get("query_id")) in existing
+    }
+    trajs: list[Trajectory] = []
+    t0 = time.time()
+
+    if pending_rows:
+        if not tools_spec["retriever_url"]:
+            if not args.index_glob and retriever is None:
+                raise SystemExit("要么给 --retriever-url，要么给 --index-glob 让主进程起一个本地检索服务")
+            tools_spec["retriever_url"], keepalive = start_local_server(
+                {
+                    "index_glob": resolve_glob(args.index_glob) if args.index_glob else "",
+                    "corpus_path": resolve_path(args.corpus_path) if args.corpus_path else None,
+                    "model_path": resolve_path(args.model_path) if args.model_path else None,
+                    "adapter_path": resolve_path(args.adapter_path) if getattr(args, "adapter_path", None) else None,
+                    "device": args.device,
+                    "preview_tokens": args.preview_tokens,
+                },
+                port=args.serve_port,
+                retriever=retriever,
+            )
+            logger.info("本地检索服务已起: %s", tools_spec["retriever_url"])
+        config = RolloutConfig(
+            max_concurrency=concurrency, max_turns=args.max_turns, system_prompt=BROWSECOMP_SYSTEM
+        )
+
+        init_ray()
+        import ray
+
+        telemetry_dir = os.path.join(args.out, "live") if args.out else None
+        worker_cls = ray.remote(EvalWorker)
+        actor_concurrency = max(concurrency * 2, 16)
+        workers = [
+            worker_cls.options(max_concurrency=actor_concurrency).remote(
+                llm_spec, tools_spec, config, worker_id=wi, telemetry_dir=telemetry_dir
+            )
+            for wi in range(args.workers)
+        ]
+
+        total_slots = args.workers * concurrency
+        flush_every = max(8, min(16, batch_size // 2))
+        n_batches = max(1, (len(pending_rows) + batch_size - 1) // batch_size)
+        queue: asyncio.Queue = asyncio.Queue()
+        for r in pending_rows:
+            queue.put_nowait(r)
+        in_flight: set[str] = set()
+        completed_new = 0
+        recent_records: list[dict] = []
+
+        def _write_dispatch(status: str) -> None:
+            if not telemetry_dir:
+                return
+            cur_batch = min(n_batches, completed_new // batch_size + (1 if status == "running" else 0))
+            _atomic_write_json(
+                os.path.join(telemetry_dir, "dispatch.json"),
+                {
+                    "status": status,
+                    "mode": "streaming",
+                    "batch": cur_batch,
+                    "n_batches": n_batches,
+                    "total_queries": len(rows),
+                    "completed_queries": len(done_by_qid),
+                    "in_flight_qids": sorted(in_flight),
+                    "remaining_queries": queue.qsize(),
+                    "workers": args.workers,
+                    "concurrency_per_worker": concurrency,
+                    "total_slots": total_slots,
+                    "retriever_url": tools_spec["retriever_url"],
+                    "llm_model": args.llm_model,
+                    "harness": harness_name,
+                    "model_path": args.model_path,
+                    "max_tokens": args.max_tokens,
+                    "rpm": total_rpm,
+                    "started_at": t0,
+                    "updated_at": time.time(),
+                },
+            )
+
+        async def _slot_pump(wi: int, si: int) -> None:
+            nonlocal completed_new
+            # 轻微错峰起步（每槽位间隔 0.12s），避免首轮 16 路同一毫秒齐射撞 429
+            await asyncio.sleep((wi * concurrency + si) * 0.12)
+            while True:
+                try:
+                    row = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                qid = str(row.get("query_id"))
+                in_flight.add(qid)
+                _write_dispatch("running")
+                traj = await workers[wi].run_one.remote(build_prompt(row), qid, si)
+                trajs.append(traj)
+                rec = build_records([row], [traj], qrels)[0]
+                done_by_qid[rec["query_id"]] = rec
+                recent_records.append(rec)
+                in_flight.discard(qid)
+                completed_new += 1
+                _write_dispatch("running")
+
+                if completed_new % flush_every == 0 or completed_new == len(pending_rows):
+                    ordered = [done_by_qid[str(r.get("query_id"))] for r in rows if str(r.get("query_id")) in done_by_qid]
+                    chunk_recs = recent_records[:]
+                    recent_records.clear()
+                    logger.info(
+                        "流式进度 %d/%d (总 %d/%d): 本段 %d 条, 累计 EM %.2f%%, 累计证据召回 %.2f%%, "
+                        "本段平均轮数 %.1f, search %.1f, browse %.1f, 在途 %d, 用时 %.0fs",
+                        completed_new, len(pending_rows), len(ordered), len(rows), len(chunk_recs),
+                        100 * sum(r["em"] for r in ordered) / len(ordered),
+                        100 * (aggregate_metrics(ordered).get("evidence_recall_macro") or 0.0),
+                        sum(r["turns"] for r in chunk_recs) / max(len(chunk_recs), 1),
+                        sum(r["n_search"] for r in chunk_recs) / max(len(chunk_recs), 1),
+                        sum(r["n_browse"] for r in chunk_recs) / max(len(chunk_recs), 1),
+                        len(in_flight),
+                        time.time() - t0,
+                    )
+                    flush_outputs(args.out, ordered)
+
+        try:
+            _write_dispatch("running")
+            await asyncio.gather(
+                *[_slot_pump(wi, si) for wi in range(args.workers) for si in range(concurrency)]
+            )
+            _write_dispatch("completed")
+        finally:
+            for w in workers:
+                try:
+                    ray.kill(w)
+                except Exception:
+                    pass
+            stop_local_server(keepalive)
+
+    elapsed = time.time() - t0
+    records = [done_by_qid[str(r.get("query_id"))] for r in rows if str(r.get("query_id")) in done_by_qid]
+    summary = summarize_records(
+        records,
+        elapsed=elapsed,
+        workers=args.workers,
+        batch_size=batch_size,
+        per_worker=per_worker,
+        concurrency=concurrency,
+        config_meta=config_meta,
+        trajs=trajs,
+    )
     return {"summary": summary, "records": records}
 
 
@@ -578,6 +1128,7 @@ def main() -> None:
 
     ap = argparse.ArgumentParser(description="BrowseComp-Plus 评测（Ray 多 worker）")
     ap.add_argument("--queries", default=env("ISP_QUERIES", "data/browsecomp_plus/processed/queries.jsonl"))
+    ap.add_argument("--query-ids-file", default=None, help="只评测该文件里列出的 query_id（支持 JSON 数组 / folds 字典 / 每行一个 ID）")
     ap.add_argument("--qrels-dir", default=env("ISP_QRELS_DIR", "data/browsecomp_plus/processed"))
     ap.add_argument("--limit", type=int, default=0, help="总共跑多少题，0 表示全部")
     ap.add_argument("--offset", type=int, default=0)
@@ -595,14 +1146,20 @@ def main() -> None:
     ap.add_argument("--index-glob", default=env("ISP_INDEX_GLOB"))
     ap.add_argument("--corpus-path", default=env("ISP_CORPUS_PATH"))
     ap.add_argument("--model-path", default=env("ISP_MODEL_PATH"))
+    ap.add_argument("--adapter-path", default=None, help="挂载冻结索引的 query-side adapter .pt 权重")
     ap.add_argument("--device", default=env("ISP_DEVICE", "auto"))
 
     ap.add_argument("--llm-kind", default="openai", choices=["openai", "mock"])
     ap.add_argument("--llm-base-url", default=env("ISP_LLM_BASE_URL", "http://127.0.0.1:8000/v1"))
     ap.add_argument("--llm-model", default=env("ISP_LLM_MODEL", "Qwen3-32B"))
+    ap.add_argument("--harness", default=env("ISP_HARNESS", "auto"), choices=list(AVAILABLE_HARNESSES),
+                    help="工具解析与推理提取 harness（auto / hy / deepseek，可运行期热切换）")
     ap.add_argument("--llm-api-key", default=env("ISP_LLM_API_KEY"))
     ap.add_argument("--temperature", type=float, default=float(env("ISP_TEMPERATURE", 0.0)))
-    ap.add_argument("--max-tokens", type=int, default=int(env("ISP_MAX_TOKENS", 1024)))
+    ap.add_argument("--max-tokens", type=int, default=int(env("ISP_MAX_TOKENS", 16384)))
+    ap.add_argument("--rpm", type=float, default=float(env("ISP_LLM_RPM", 120)),
+                    help="全局 LLM 每分钟最大请求数（自动均分到各 worker，0 表示不限速）")
+    ap.add_argument("--resume", action="store_true", help="跳过 --out/trajectories.jsonl 中已完成且无报错的题目")
     args = ap.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
